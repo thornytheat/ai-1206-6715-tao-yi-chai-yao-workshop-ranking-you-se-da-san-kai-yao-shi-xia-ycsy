@@ -124,6 +124,22 @@ class SlateArchiveRepository:
             ).fetchone()
         return _row_to_entry(row)
 
+    def get_slate(self, slate_id: str) -> SlateArchiveEntry:
+        """Fetch a single archived final slate by its primary key."""
+        if not slate_id or not isinstance(slate_id, str):
+            raise RankLogError("INVALID_SLATE_ID", "slate_id must be a non-empty string")
+        with self.wal_store.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM pottery_rank_slates WHERE slate_id = ?;",
+                (slate_id,),
+            ).fetchone()
+        if row is None:
+            raise RankLogError(
+                "SLATE_NOT_FOUND",
+                f"Archived final slate '{slate_id}' does not exist",
+            )
+        return _row_to_entry(row)
+
     def query_slates(
         self,
         config_hash: str | None = None,

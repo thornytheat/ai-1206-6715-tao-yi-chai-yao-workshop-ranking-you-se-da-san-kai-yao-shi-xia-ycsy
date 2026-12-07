@@ -71,6 +71,10 @@ class PotteryRankLogService:
             self._summary_cache.clear()
         return entry
 
+    def get_slate(self, slate_id: str) -> SlateArchiveEntry:
+        """Fetch one archived final slate (the issued 终排单) by slate_id."""
+        return self._repo.get_slate(slate_id)
+
     def list_slates(
         self,
         config_hash: str | None = None,

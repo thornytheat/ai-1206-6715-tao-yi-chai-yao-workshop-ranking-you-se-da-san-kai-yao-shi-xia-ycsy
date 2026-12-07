@@ -25,6 +25,13 @@ from ceramic_studio_rank.firing_win_rerank import FiringWindowError
 from ceramic_studio_rank.glaze_welford import WelfordNormalizationError
 from ceramic_studio_rank.potter_ctx_in import PotterContextError
 from ceramic_studio_rank.pottery_rank_log import RankLogError
+from ceramic_studio_rank.slate_continuation import (
+    SlateConflictError,
+    SlateContinuationError,
+    extract_closure_events,
+    extract_continuation_options,
+    has_continuation_intent,
+)
 from ceramic_studio_rank.studio_fine_score import FineScoreError
 from ceramic_studio_rank.studio_pol_vault import PolicyVaultError
 
@@ -32,10 +39,23 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness, WAL mode, and active policy hash"},
     {"method": "GET", "path": "/routes", "summary": "HTTP endpoint catalog"},
     {"method": "GET", "path": "/api/pottery/logs", "summary": "Query archived ranking slates"},
-    {"method": "POST", "path": "/api/pottery/rank", "summary": "Rank ceramic studios for a visitor session"},
+    {"method": "GET", "path": "/api/pottery/slate", "summary": "Fetch one issued 终排单 by slate_id or the effective slate by session_id"},
+    {"method": "POST", "path": "/api/pottery/rank", "summary": "Rank ceramic studios for a visitor session (supports continuation fields)"},
+    {"method": "POST", "path": "/api/pottery/slate/continue", "summary": "Continue the same session's final slate after kiln closures with seat adjudication"},
+    {"method": "POST", "path": "/api/pottery/slate/replan", "summary": "Alias for /api/pottery/slate/continue"},
+    {"method": "POST", "path": "/api/pottery/rank/continue", "summary": "Continuation entry on the existing recommendation route family"},
     {"method": "POST", "path": "/api/pottery/policy/publish", "summary": "Publish new policy with optimistic lock"},
     {"method": "POST", "path": "/api/pottery/policy/rollback", "summary": "Roll back policy to target version"},
 ]
+
+CONTINUATION_PATHS = frozenset(
+    {
+        "/api/pottery/slate/continue",
+        "/api/pottery/slate/replan",
+        "/api/pottery/rank/continue",
+        "/api/pottery/continuation",
+    }
+)
 
 
 def _parse_iso_optional(raw: Any) -> datetime | None:
@@ -137,6 +157,37 @@ def create_request_handler(engine: CeramicStudioRankEngine) -> type[BaseHTTPRequ
                     )
                     return
 
+                if path == "/api/pottery/slate":
+                    slate_id = query.get("slate_id", [None])[0]
+                    sess_id = query.get("session_id", [None])[0]
+                    if slate_id:
+                        entry = engine.rank_log.get_slate(slate_id)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"slate": entry.to_dict(), "pointer": engine.slate_continuation.repo.get_pointer(entry.session_id)},
+                        )
+                        return
+                    if sess_id:
+                        effective = engine.slate_continuation.get_effective_slate(sess_id)
+                        if effective is None:
+                            entries, _ = engine.rank_log.list_slates(session_id=sess_id, limit=1)
+                            if not entries:
+                                raise RankLogError(
+                                    "SLATE_NOT_FOUND",
+                                    f"No final slate found for session '{sess_id}'",
+                                )
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {"slate": entries[0].to_dict(), "pointer": None},
+                            )
+                            return
+                        self._send_json(HTTPStatus.OK, effective)
+                        return
+                    raise RankLogError(
+                        "MISSING_SLATE_QUERY",
+                        "Provide 'slate_id' or 'session_id' query parameter",
+                    )
+
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"error_code": "ROUTE_NOT_FOUND", "message": f"Unknown route {path}"},
@@ -146,6 +197,23 @@ def create_request_handler(engine: CeramicStudioRankEngine) -> type[BaseHTTPRequ
                     HTTPStatus.BAD_REQUEST,
                     {"error_code": exc.code, "message": exc.message},
                 )
+
+        def _run_continuation(self, engine: CeramicStudioRankEngine, body: dict[str, Any]) -> dict[str, Any]:
+            if "session" not in body or "studios" not in body:
+                raise PotterContextError(
+                    "MISSING_RANK_FIELDS",
+                    "Payload requires 'session' object and 'studios' list",
+                )
+            ref_utc = _parse_iso_optional(body.get("reference_utc"))
+            options = extract_continuation_options(body)
+            closures = extract_closure_events(body)
+            return engine.continue_slate(
+                session_payload=body["session"],
+                studios_payload=body["studios"],
+                reference_utc=ref_utc,
+                closure_events=closures,
+                **options,
+            )
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -158,14 +226,22 @@ def create_request_handler(engine: CeramicStudioRankEngine) -> type[BaseHTTPRequ
                             "MISSING_RANK_FIELDS",
                             "Payload requires 'session' object and 'studios' list",
                         )
-                    ref_utc = _parse_iso_optional(body.get("reference_utc"))
-                    persist_log = bool(body.get("persist_log", True))
-                    result = engine.rank_session(
-                        session_payload=body["session"],
-                        studios_payload=body["studios"],
-                        reference_utc=ref_utc,
-                        persist_log=persist_log,
-                    )
+                    if has_continuation_intent(body):
+                        result = self._run_continuation(engine, body)
+                    else:
+                        ref_utc = _parse_iso_optional(body.get("reference_utc"))
+                        persist_log = bool(body.get("persist_log", True))
+                        result = engine.rank_session(
+                            session_payload=body["session"],
+                            studios_payload=body["studios"],
+                            reference_utc=ref_utc,
+                            persist_log=persist_log,
+                        )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path in CONTINUATION_PATHS:
+                    result = self._run_continuation(engine, body)
                     self._send_json(HTTPStatus.OK, result)
                     return
 
@@ -230,6 +306,20 @@ def create_request_handler(engine: CeramicStudioRankEngine) -> type[BaseHTTPRequ
                         "expected_version": exc.expected_version,
                         "actual_version": exc.actual_version,
                     },
+                )
+            except SlateConflictError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error_code": exc.code,
+                        "message": exc.message,
+                        **exc.details,
+                    },
+                )
+            except SlateContinuationError as exc:
+                self._send_json(
+                    exc.http_status if isinstance(exc.http_status, int) else HTTPStatus.BAD_REQUEST,
+                    {"error_code": exc.code, "message": exc.message, **exc.details},
                 )
             except (
                 PotterContextError,

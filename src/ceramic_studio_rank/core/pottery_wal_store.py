@@ -253,6 +253,58 @@ class PotteryWalStore:
                 ON pottery_rank_slates (config_hash, created_at_utc DESC);
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pottery_session_slate_pointer (
+                    session_id TEXT PRIMARY KEY,
+                    current_slate_id TEXT NOT NULL,
+                    parent_slate_id TEXT,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    policy_version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pottery_slate_idempotency (
+                    idempotency_key TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    base_slate_id TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    outcome_slate_id TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pottery_slate_idem_session
+                ON pottery_slate_idempotency (session_id, created_at_utc DESC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pottery_slate_lineage (
+                    lineage_id TEXT PRIMARY KEY,
+                    child_slate_id TEXT NOT NULL,
+                    parent_slate_id TEXT,
+                    session_id TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    verdict_json TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pottery_slate_lineage_session
+                ON pottery_slate_lineage (session_id, created_at_utc DESC);
+                """
+            )
 
     @contextmanager
     def read_connection(self) -> Iterator[sqlite3.Connection]:

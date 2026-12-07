@@ -15,6 +15,7 @@
 | `firing_win_rerank` | 开窑半开时段校验、指数半衰期临期加权与空池守卫 | `FiringWinRerankService.rerank` | `src/ceramic_studio_rank/firing_win_rerank/kiln_countdown.py` | `tests/test_firing_win_rerank.py` |
 | `studio_pol_vault` | SQLite WAL 乐观锁策略发布/回滚与配置哈希广播失效 | `CLI publish/rollback` / `POST /api/pottery/policy/*` | `src/ceramic_studio_rank/studio_pol_vault/policy_registry.py` | `tests/test_studio_pol_vault.py` |
 | `pottery_rank_log` | 绑定策略哈希的终排单归档查询与原子 JSON 导出 | `CLI logs` / `GET /api/pottery/logs` | `src/ceramic_studio_rank/pottery_rank_log/slate_archiver.py` | `tests/test_pottery_rank_log.py` |
+| `slate_continuation` | 同一会话终排单封窑续用：撤场、逐席裁定（原位补缺/局部重排）、连屏守卫、会话指针 CAS 与幂等重试台账 | `Engine.continue_slate` / `POST /api/pottery/slate/continue`（及 `/api/pottery/rank` 续排字段、`CLI continue`） | `src/ceramic_studio_rank/slate_continuation/seat_adjudicator.py` | `tests/test_slate_continuation.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -26,6 +27,9 @@
 | 整数配额舍入尾差 | 各流派独立取整后总槽位少于或多于目标数 | 采用 `Decimal` 精确比例加最大余额（Hamilton）法分配并校验总和守恒 | `src/ceramic_studio_rank/craft_div_mixer/slate_mixer.py` | `tests/test_craft_div_mixer.py::TestCraftDivMixer::test_largest_remainder_quota_conservation` |
 | 跨时区开窑临界端点重合 | 相邻开窑窗口端点 `12:00Z` 被重复计入或遗漏 | 所有时段统一归约到 UTC 并采用左闭右开 `[start, end)` 重叠与包含判定 | `src/ceramic_studio_rank/firing_win_rerank/kiln_countdown.py` | `tests/test_firing_win_rerank.py::TestFiringWinRerank::test_half_open_utc_window_boundary_no_double_count` |
 | 策略变更后下游陈旧缓存 | 权重或半衰期改版后仍命中旧缓存结果 | `studio_pol_vault` 切换 `config_hash` 后通过 `PolicyEpochBus` 同步清空精排、重排与日志缓存 | `src/ceramic_studio_rank/core/pottery_wal_store.py` | `tests/test_end_to_end.py::TestEndToEnd::test_policy_publish_rollback_invalidates_three_modules` |
+| 封窑后续排的连屏与位次漂移 | 朴素原位补缺让候补技法与邻位相同产生连屏；整单重排又可能把临期开窑工坊挤后 | 系统按剩余可约场次逐席裁定：可安全原位补缺则保留位次；会连屏的席位并入连续局部段做边界约束求解；仍可约旧单席位一律 `KEEP_POSITION`；`in_place`/`full_rerank` 作为对照策略保留 | `src/ceramic_studio_rank/slate_continuation/seat_adjudicator.py` | `tests/test_slate_continuation.py::TestSlateContinuationEngine::test_collision_trap_adaptive_segment_clean_but_in_place_连屏` |
+| 并发换版下旧续排覆盖新单 | 旧策略在排结果提交时，同会话已有更新的生效终排单 | 会话指针 `pottery_session_slate_pointer` 与新单/血缘/幂等记录在同一 `BEGIN IMMEDIATE` 事务内做基准单与 revision 比较交换，失配抛 `SlateConflictError`（HTTP 409）并回滚 | `src/ceramic_studio_rank/slate_continuation/repository.py` | `tests/test_slate_continuation.py::TestSlateContinuationEngine::test_stale_plan_committed_after_new_effective_slate_is_rejected` |
+| 同条件重试重复出单 | 客户端重试导致重复终排单与重复审计行 | 规范化条件指纹派生幂等键（或显式 `idempotency_key`），提交事务先查台账，命中即回放首次响应且不插入；同键异条件返回 409 | `src/ceramic_studio_rank/slate_continuation/service.py` | `tests/test_slate_continuation.py::TestSlateContinuationEngine::test_retry_with_original_conditions_replays_original_slate_without_new_row` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与配置哈希一致**：`studio_pol_vault` 每次发布产生严格递增的整数版本号，并基于规范化 JSON 计算 SHA-256 `config_hash`；每次精排结果与审计日志均携带同一 `config_hash`。

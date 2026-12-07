@@ -1,0 +1,40 @@
+"""Alias module for the slate continuation (终排单续用/封窑重排) subsystem."""
+
+from ceramic_studio_rank.slate_continuation import (
+    Adjudication,
+    ClosureEvent,
+    ContinuationPlan,
+    ContinuationRequest,
+    SlateConflictError,
+    SlateContinuationError,
+    SlateContinuationService as SlateResumeService,
+    SlateReplanService,
+    SlateResumeService,
+    STRATEGY_ADAPTIVE,
+    STRATEGY_FULL_RERANK,
+    STRATEGY_IN_PLACE,
+    SeatVerdict,
+    adjudicate_repair,
+    extract_closure_events,
+    extract_continuation_options,
+)
+
+__all__ = [
+    "SlateResumeService",
+    "SlateReplanService",
+    "SlateContinuationService",
+    "SlateContinuationError",
+    "SlateConflictError",
+    "ContinuationRequest",
+    "ContinuationPlan",
+    "ClosureEvent",
+    "SeatVerdict",
+    "Adjudication",
+    "adjudicate_repair",
+    "parse_closure_events",
+    "extract_closure_events",
+    "extract_continuation_options",
+    "STRATEGY_ADAPTIVE",
+    "STRATEGY_IN_PLACE",
+    "STRATEGY_FULL_RERANK",
+]

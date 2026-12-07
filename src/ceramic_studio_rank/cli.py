@@ -38,6 +38,10 @@ from ceramic_studio_rank.pottery_rank_log import (
     PotteryRankLogService,
     RankLogError,
 )
+from ceramic_studio_rank.slate_continuation import (
+    SlateContinuationError,
+    SlateContinuationService,
+)
 from ceramic_studio_rank.studio_fine_score import (
     FineRankPolicySpec,
     FineScoreError,
@@ -83,6 +87,16 @@ class CeramicStudioRankEngine:
             namespace=self.store.namespace,
         )
         self.rank_log = PotteryRankLogService(self.store)
+        self.slate_continuation = SlateContinuationService(
+            wal_store=self.store,
+            ctx_service=self.ctx_service,
+            fine_scorer=self.fine_scorer,
+            div_mixer=self.div_mixer,
+            win_reranker=self.win_reranker,
+            pol_vault=self.pol_vault,
+            rank_log=self.rank_log,
+            spec_factory=self._build_stage_specs,
+        )
 
     def _build_stage_specs(
         self, snapshot: StudioPolicySnapshot
@@ -124,8 +138,29 @@ class CeramicStudioRankEngine:
         studios_payload: list[dict[str, Any]],
         reference_utc: datetime | None = None,
         persist_log: bool = True,
+        continuation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run end-to-end ceramic studio fine-ranking, diversity mixing, and urgency reranking."""
+        """Run end-to-end ceramic studio fine-ranking, diversity mixing, and urgency reranking.
+
+        When ``continuation`` carries a base slate reference or closure events the
+        call is routed to the slate continuation flow (续用终排单/封窑裁定).
+        """
+        if continuation:
+            from ceramic_studio_rank.slate_continuation import (
+                extract_closure_events,
+                extract_continuation_options,
+            )
+
+            options = extract_continuation_options(continuation)
+            closures = extract_closure_events(continuation)
+            return self.continue_slate(
+                session_payload=session_payload,
+                studios_payload=studios_payload,
+                reference_utc=reference_utc,
+                closure_events=closures,
+                **options,
+            )
+
         snapshot = self.pol_vault.get_active_policy()
         fine_spec, div_spec, win_spec = self._build_stage_specs(snapshot)
 
@@ -176,6 +211,14 @@ class CeramicStudioRankEngine:
                     "quota_report": mixed_res.quota_report.to_dict(),
                 },
             )
+            # The freshly issued 终排单 becomes the session's effective order so a
+            # later continuation can run optimistic compare-and-set against it.
+            try:
+                self.slate_continuation.touch_effective_pointer(archive_entry, snapshot)
+            except Exception:
+                # Pointer bookkeeping must never break the primary ranking response;
+                # continuation can still resolve the latest archived slate by session.
+                pass
 
         return {
             "status_code": rerank_res.status_code,
@@ -189,6 +232,50 @@ class CeramicStudioRankEngine:
             "final_rerank": rerank_res.to_dict(),
             "rejected_summary": rejected_summary,
         }
+
+    def continue_slate(
+        self,
+        session_payload: dict[str, Any],
+        studios_payload: list[dict[str, Any]],
+        reference_utc: datetime | None = None,
+        *,
+        base_slate_id: str | None = None,
+        closure_events: Any = None,
+        closed_studio_ids: Sequence[str] | None = None,
+        strategy: str | None = "adaptive",
+        idempotency_key: str | None = None,
+        expected_revision: int | None = None,
+        persist_log: bool = True,
+    ) -> dict[str, Any]:
+        """Continue the same reservation session's issued final slate.
+
+        Wires the engine's shared stage services into ``SlateContinuationService``.
+        Accepts raw closure lists or normalized ``ClosureEvent`` tuples.
+        """
+        return self.slate_continuation.continue_slate(
+            session_payload,
+            studios_payload,
+            base_slate_id=base_slate_id,
+            closure_events=closure_events,
+            closed_studio_ids=closed_studio_ids,
+            strategy=strategy,
+            idempotency_key=idempotency_key,
+            expected_revision=expected_revision,
+            reference_utc=reference_utc,
+            persist_log=persist_log,
+        )
+
+    # Vocabulary aliases for the continuation entry point.
+    continue_session_slate = continue_slate
+    continue_rank_session = continue_slate
+    continue_from_slate = continue_slate
+    slate_continue = continue_slate
+    resume_slate = continue_slate
+    resume_session = continue_slate
+    replan_session = continue_slate
+    replan_session_slate = continue_slate
+    replan_slate = continue_slate
+    run_continuation = continue_slate
 
 
 def _resolve_db_path(cli_db: str | None) -> Path:
@@ -247,6 +334,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--limit", type=int, default=20)
     p_logs.add_argument("--export-json", default=None, help="Optional atomic JSON export path")
 
+    p_cont = sub.add_parser(
+        "continue",
+        help="Continue an issued final slate for the same session after kiln closures",
+    )
+    p_cont.add_argument("--input-json", required=True, help="JSON file with session, studios and continuation fields")
+    p_cont.add_argument("--reference-utc", default=None, help="Optional reference UTC ISO timestamp")
+
     return parser
 
 
@@ -280,6 +374,25 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]]:
                 doc["session"],
                 doc["studios"],
                 reference_utc=_parse_reference_utc(args.reference_utc),
+            )
+            return 0, out
+
+        if args.command == "continue":
+            from ceramic_studio_rank.slate_continuation import (
+                extract_closure_events,
+                extract_continuation_options,
+            )
+
+            doc = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+            ref_raw = args.reference_utc or doc.get("reference_utc")
+            options = extract_continuation_options(doc)
+            closures = extract_closure_events(doc)
+            out = engine.continue_slate(
+                doc["session"],
+                doc["studios"],
+                reference_utc=_parse_reference_utc(ref_raw),
+                closure_events=closures,
+                **options,
             )
             return 0, out
 
@@ -332,6 +445,7 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]]:
         FiringWindowError,
         PolicyVaultError,
         RankLogError,
+        SlateContinuationError,
         StaleVersionError,
         StoragePersistenceError,
         json.JSONDecodeError,
